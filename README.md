@@ -103,3 +103,68 @@ roughly 3,900 windows and seconds of compute.
 Recordings come from the Healthy Brain Network EEG distribution (Release 4,
 OpenNeuro accession ds005508) and are not redistributed here. Generated caches,
 runs, checkpoints and predictions are excluded from version control.
+
+## Reproduction details and interpretation
+
+### Processing and prediction path
+
+```mermaid
+flowchart TD
+  A[Resting EEG: 20 to 68 s] --> B[12 nonoverlapping 4 s epochs; 18 electrodes]
+  B --> C[Seven node features and signal-derived priors]
+  C --> D[Frozen spatial graph transform]
+  D --> E[Frozen temporal pool of observed prefix]
+  E --> F[Trained logistic readout]
+  F --> G[Temperature scaling]
+  G --> H{Agreement, confidence and drift?}
+  H -->|Yes| I[Stop; return class and probability]
+  H -->|No| J[Next checkpoint; at 48 s return full-budget output]
+  J --> E
+```
+
+The first prediction uses 8 s, after two epochs; subsequent checkpoints occur at 16, 24, 32, 40 and 48 s. The clock describes **observed recording duration within the retained 48 s**, excluding the discarded initial 20 s and setup time. Every prefix is encoded from its observed epochs alone. In the released implementation, `Reservoir.prefixes` computes all prefixes from a cached 48 s window; this is a retrospective simulation of streaming inference, not a measured real-time deployment.
+
+### Symbols and fitted quantities
+
+For one epoch, let \(Z\in\mathbb{R}^{C\times7}\) denote standardized node features, \(C=18\), and \(d=24\). The features are log relative power in five bands (1–4, 4–8, 8–13, 13–30 and 30–40 Hz), log RMS and mean absolute first difference divided by RMS. A node is valid when RMS exceeds \(10^{-8}\). For each epoch, \(m\) is the median RMS of valid nodes and \(q_i=\mathbf{1}_{i\text{ valid}}\exp[-|\log((r_i+10^{-8})/(m+10^{-8}))|]\). Thus \(q_i\) is a signal-derived per-electrode quality weight; it is not fitted. Invalid nodes have zero weight and are masked as attention targets.
+
+Let \(A_{ij}=|\operatorname{corr}(x_i,x_j)|\), computed from the **entire observed four-second epoch**. Let \(S_{ij}=\exp[-|\operatorname{corr}(x_i^{(1)},x_j^{(1)})-\operatorname{corr}(x_i^{(2)},x_j^{(2)})|]\), comparing its two halves. The graph prior in the implemented model is \(P_{ij}=A_{ij}S_{ij}+\mathbf{1}_{i=j}\). Its log enters the attention logits as \(\log(P_{ij}+10^{-4})\), alongside \(\log(q_j+\epsilon)\), where \(\epsilon=10^{-8}\). The additive diagonal permits a self-edge even when correlation is zero. These pairwise quantities are computed from each recording, without trainable connectivity parameters; they depend on the signal, so the prior is **not constant across children or epochs**.
+
+The matrices \(W\in\mathbb{R}^{7\times24}\), \(V,F,Q\in\mathbb{R}^{24\times24}\) are Gaussian random projections drawn once per fold from seed 17 and left frozen. \(W\) maps node features to width 24; \(V\) transforms attention messages; \(F\) is a residual node transform; \(Q\) projects epoch vectors for temporal attention. The standardization moments, a `StandardScaler` for the pooled representations, and a logistic regression readout **are fitted on the fit-role subjects only**. The temperature is fitted on the separate calibration role; the stopping threshold is selected on the policy role. Thus “graph attention encoder” describes the structure of a *random-feature* encoder, not an end-to-end trained GAT.
+
+The temporal attention logits are \(\ell_{mn}=((u_mQ)(u_nQ)^\top)/\sqrt{24}-|m-n|/4\), where \(u_m\) is the reliability-weighted node mean for epoch \(m\). The pool averages \(\tanh[u_m+\sum_n\operatorname{softmax}_n(\ell_{mn})u_n]\), then concatenates the mean and standard deviation of the raw pooled node features. Only the epochs in the current prefix enter this calculation.
+
+### Temperature and stopping
+
+For a logistic logit \(z\), the calibrated probability is \(p_T=\sigma(z/T)\). On **all six checkpoints of calibration-role subjects**, the code minimizes mean binary negative log likelihood over \(\log T\in[-2,2]\), using bounded scalar optimization, so \(T\in[e^{-2},e^2]\approx[0.135,7.389]\). The optimizer is continuous within this interval; 7.39 is a rounded upper-bound solution, not an independently established optimal value. \(T>1\) pulls probabilities toward 0.5 while preserving predicted class and ranking; at the boundary, a raw probability 0.90 becomes approximately 0.574 after scaling. This makes a 0.75 confidence threshold much harder to reach. It does **not** establish that the negative-control model is calibrated out of sample: the boundary optimum calls for a calibration diagnostic and a wider-range sensitivity check. Temperature scaling alone cannot change the full-budget BA or AUC, but it can change who stops.
+
+For checkpoint indices \(j=0,\ldots,5\), define predicted label \(c_j=\mathbf{1}[p_j\ge0.5]\) and confidence \(h_j=\max(p_j,1-p_j)\). The algorithm examines \(j=1,2,3,4\) in order, and stops at the first index satisfying all three conditions:
+
+1. Agreement: \(c_j=c_{j-1}\).
+2. Confidence: \(\min(h_j,h_{j-1})\ge\tau\).
+3. Drift: \(|p_j-p_{j-1}|\le\delta=0.08\).
+
+If none qualifies, it returns the full-budget prediction at \(j=5\), 48 s. An early stable stop cannot occur at 8 s because two observed checkpoints are required; its earliest stop is 16 s. This rule compares **two consecutive checkpoints** and is not a guarantee of lasting stability at later checkpoints. `confidence_only` stops at the first checkpoint with \(h_j\ge\tau\), including 8 s. The threshold candidates are \(\{0.75,0.85,0.90,0.95,0.99,1.01\}\); 1.01 deliberately prevents early stopping. On policy-role subjects, retain candidates whose BA is at least full-budget BA minus 0.02, and minimize mean observed seconds, using lower \(\tau\) to break duration ties. This is a fixed finite search, not risk control.
+
+The 12 epochs set a 48 s retrospective budget with six 8 s spaced checks. The 4 s feature windows support the stated Welch spectra; checking every two windows avoids decisions based on a single new epoch. The fixed drift tolerance of 0.08 and feasibility allowance of 0.02 were design choices; the released evaluation has **not** established their optimality or sensitivity. Comparisons among tolerances and checkpoint schedules must reselect thresholds within the policy role and evaluate on untouched test subjects. The results should be read as conditional on these choices, not as evidence that they are universally appropriate.
+
+### Cohort choices and limitations
+
+The 18 named electrodes in `configs/hbn.json` approximate standard 10–20 coverage: bilateral frontal, temporal, central, parietal and occipital sites plus midline Fz and Pz. They reduce sensor count while retaining broad hemispheric and anterior–posterior coverage. Cz is the recording reference and is flat in these files, so it is excluded. This mapping is a montage-based **design choice**, not a data-driven sensor selection or proof that 18 sites suffice. Sparse sampling removes local spatial detail and may bias the correlation prior; a matched 18-vs-129 montage experiment has not been run. Verify electrode coordinates and channel references against the exact release before making anatomical claims.
+
+Age 10 years was used as a round developmental cut near the observed cohort median (9.75 years) and yielded 147 positive of 318 subjects. This keeps both age groups represented; it is not a physiological transition point. The negative control uses a strict above-cohort-median CBCL attention split (156/156 among 312), which is a convenient balanced label rather than a validated clinical threshold. The **cohort-wide attention median is chosen before the subject splits**, so the label definition uses pooled, unlabeled test-subject score distribution. That does not train the EEG predictor on test EEG, but limits claims about prospective generalization of the threshold. Neither age-cut nor CBCL-cut sensitivity has been measured. Alternative cut points require regenerating labels and repeating subject-level validation. A participant near either threshold can change class from a small cut-point change.
+
+The fixed 8 s baseline attains BA 0.700 versus 0.715 at 48 s, whereas the stable policy uses 35.9 s for BA 0.712. Consequently, these data do not establish that SPGA dominates a fixed short recording on efficiency: the extra 27.9 s beyond 8 s buys 0.012 BA, and a paired interval is required to assess whether that increment is reliable. The main measurable claim is a 12.1 s mean reduction relative to a 48 s protocol for a small observed BA change. It is an acquisition-duration estimate; it does not measure clinician time, setup, artifact rejection, equipment costs, or actual streaming compute. A real-time implementation must buffer the current 4 s epoch, compute its features and graph representation, retain previous epoch vectors, rerun prefix pooling, calibrate the logit and apply the rule at each checkpoint. The current repository does not benchmark latency or memory on acquisition hardware.
+
+A confidence-only rule is already evaluated on exactly the same subjects and predictions. It is a useful simple sequential comparator, although its mean duration differs. A selective prediction system may abstain from labeling an uncertain participant; SPGA instead continues acquiring EEG and eventually labels everyone. Conformal risk control targets calibrated expected loss under explicit assumptions; neither the confidence-only rule nor SPGA has a formal risk guarantee. Any future risk-control comparator should specify its loss, exchangeability assumptions, calibration role, coverage and handling of repeated checkpoints. See [SelectiveNet](https://proceedings.mlr.press/v97/geifman19a.html), [Conformal Risk Control](https://proceedings.iclr.cc/paper_files/paper/2024/hash/f3549ef9b5ff520a7e41ff3cc306ab2b-Abstract-Conference.html) and [temperature scaling](https://proceedings.mlr.press/v70/guo17a.html).
+
+### Paired analysis from saved output, without model refitting
+
+Run the following separately in each completed `runs/hbn_age` or `runs/hbn_attention` folder. This requires all three original output files. It uses test subjects only, resamples subject groups together, and reports paired 95% percentile intervals for BA, AUC and mean seconds. It also evaluates an explicitly retrospective `first_or_full` comparator using each fold's already selected \(\tau\): accept the first prediction when it passes confidence, otherwise use the full-budget prediction. It is *not* an independently tuned or guaranteed selective method.
+
+```bash
+python scripts/audit_existing_predictions.py runs/hbn_age --out runs/hbn_age/audit.json
+python scripts/audit_existing_predictions.py runs/hbn_attention --out runs/hbn_attention/audit.json
+```
+
+These post-hoc intervals quantify uncertainty for **existing** out-of-fold predictions. They do not address label-cut sensitivity, novel calibration fits, 18-vs-129 electrode comparisons, computational latency, or conformal guarantees. Retain the original split manifests and report exact dataset version and folds when preparing a revised manuscript.
