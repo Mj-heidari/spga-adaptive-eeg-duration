@@ -38,8 +38,10 @@ study cannot distinguish the two cases.
 | First checkpoint | 0.700 [0.651, 0.748] | 0.757 | 8.0 | 100.0 |
 | Spectral, full budget | 0.674 [0.621, 0.724] | 0.768 | 48.0 | 0.0 |
 
-The policy reduces mean acquisition by 25 % for a paired change of −0.003
-balanced accuracy, interval [−0.011, 0.000].
+The policy reduces mean observed EEG by 25% for a paired BA change of
+−0.0034, 95% interval [−0.0110, 0.0000]. AUC changes by −0.0091, with
+a descriptive paired interval [−0.0200, −0.0002]; the AUC result does not
+support a blanket claim of unchanged predictive performance.
 
 **Negative control — 312 subjects:** every policy sits at chance (balanced
 accuracy 0.484–0.522, all intervals covering 0.5). The policy stops early for
@@ -168,3 +170,40 @@ python scripts/audit_existing_predictions.py runs/hbn_attention --out runs/hbn_a
 ```
 
 These post-hoc intervals quantify uncertainty for **existing** out-of-fold predictions. They do not address label-cut sensitivity, novel calibration fits, 18-vs-129 electrode comparisons, computational latency, or conformal guarantees. Retain the original split manifests and report exact dataset version and folds when preparing a revised manuscript.
+
+
+### Retrospective audit of the original 318- and 312-subject outputs
+
+The numbers below were recomputed from the original held-out subject
+`predictions.csv`, `results.json` and `splits.json` for each endpoint with 2,000
+subject-group bootstrap resamples (seed 900). No EEG was reprocessed and no
+encoder or classifier was refitted. Intervals describe conditional uncertainty
+of these particular out-of-fold predictions. Rounded values are for reporting;
+full precision is produced by `scripts/audit_existing_predictions.py`.
+
+| Endpoint / policy | BA | AUC [95% CI] | Mean observed s |
+|---|---:|---:|---:|
+| Age / full | 0.7154 | 0.7874 [0.7366, 0.8348] | 48.00 |
+| Age / fixed 8 s | 0.6997 | 0.7568 [0.7007, 0.8069] | 8.00 |
+| Age / stable stop | 0.7120 | 0.7783 [0.7258, 0.8266] | 35.92 |
+| Age / confidence only | 0.7090 | 0.7632 [0.7100, 0.8143] | 27.52 |
+| Age / first-or-full | 0.7090 | 0.7645 [0.7104, 0.8159] | 30.26 |
+| Attention / full | 0.4840 | 0.5029 [0.4412, 0.5682] | 48.00 |
+| Attention / stable stop | 0.4840 | 0.5029 [0.4412, 0.5682] | 47.79 |
+
+| Paired age contrast, stable stop minus comparator | Δ BA [95% CI] | Δ AUC [95% CI] |
+|---|---:|---:|
+| Full | −0.0034 [−0.0110, 0.0000] | −0.0091 [−0.0200, −0.0002] |
+| Fixed 8 s | +0.0122 [−0.0314, +0.0566] | +0.0216 [−0.0113, +0.0558] |
+| Confidence only | +0.0029 [−0.0078, +0.0156] | +0.0151 [−0.0018, +0.0359] |
+| First-or-full | +0.0029 [−0.0078, +0.0156] | +0.0138 [−0.0037, +0.0345] |
+
+The first-or-full comparator uses the stable policy's fold-specific
+thresholds; it was not independently selected. Against the 8 s baseline, the
+BA and AUC intervals overlap zero, so the incremental benefit of adaptation
+has not been established here. Against full 48 s, the AUC interval lies just
+below zero; its narrow upper-bound exclusion is conditional on the fitted
+models and on this prespecified cohort bootstrap, and should not be read as a
+new-population guarantee or a multiplicity-adjusted test. The negative-control
+stable policy produces the same predictions as full budget at 312 subjects,
+with paired BA and AUC differences exactly zero in these saved outputs.
