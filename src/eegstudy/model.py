@@ -51,7 +51,11 @@ class Reservoir:
         self.Q=r.normal(0,1/np.sqrt(d),(d,d))
         self.d=d; self.fs=fs
     def fit(self,records):
-        z=np.concatenate([features(w,self.fs)[0][features(w,self.fs)[1]>0] for w in records])
+        valid_nodes=[]
+        for w in records:
+            z,q,_,_=features(w,self.fs)
+            valid_nodes.append(z[q>0])
+        z=np.concatenate(valid_nodes)
         if not len(z): raise ValueError("No valid training nodes")
         self.mu=z.mean(0); self.sd=np.maximum(z.std(0),.1)
         return self
